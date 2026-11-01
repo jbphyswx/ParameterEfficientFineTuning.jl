@@ -1,0 +1,12 @@
+[deps]
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+LowRankAdaptation = "42630db2-f68c-4dbc-8011-4aeb63f2007e"
+ParameterEfficientFineTuning = "bb1006e0-74fe-4f1d-b45c-767ac2eb14b0"
+
+[sources]
+LowRankAdaptation = { path = "../LowRankAdaptation" }
+ParameterEfficientFineTuning = { path = ".." }
+
+[compat]
+Documenter = "1"
+julia = "1.11"
