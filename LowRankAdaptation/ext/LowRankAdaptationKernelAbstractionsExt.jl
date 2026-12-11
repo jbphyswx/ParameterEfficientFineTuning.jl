@@ -1,0 +1,6 @@
+module LowRankAdaptationKernelAbstractionsExt
+
+using LowRankAdaptation: LowRankAdaptation, LowRankAdaptation as LoRA
+using KernelAbstractions: KernelAbstractions, KernelAbstractions as KA
+
+end # LowRankAdaptationKernelAbstractionsExt

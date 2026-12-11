@@ -1,12 +1,18 @@
 """
 Base type for adapters implemented in `ParameterEfficientFineTuning`.
 
-Adapters implement [`nparams`](@ref), [`reference_point`](@ref), [`segments`](@ref), and
-[`add_delta!`](@ref). An adapter may be shared by concurrent tasks with separate output arrays.
-The caller selects the arrays; adapters have no knowledge of the model containing them.
+Adapters implement [`nparams`](@ref), [`reference_point`](@ref), [`segments`](@ref), [`workspace`](@ref), and
+[`add_delta!`](@ref). An adapter may be shared by concurrent tasks with separate output arrays and workspaces.
+The caller selects the arrays, as a tuple or an abstract vector; adapters have no knowledge of the model
+containing them. Per-array data is stored in a collection of the same kind as the selection, and frozen arrays
+are arrays of the same kind as the parameter arrays. Frozen arrays, scales, and `θ₀` take the floating-point type
+of the arrays the adapter is built from.
 LowRankAdaptation has its own interface; the umbrella functions delegate low-rank arguments to it.
 """
 abstract type Adapter end
+
+"""A tuple or an abstract vector with elements of type `T`."""
+const Collection{T} = Union{Tuple{Vararg{T}}, AbstractVector{<:T}}
 
 """Number of trainable parameters of an adapter."""
 function nparams end
@@ -22,43 +28,84 @@ Named pieces of `θ`, covering `1:nparams(adapter)` in order.
 function segments end
 
 """
-    add_delta!(out, adapter, base, θ)
+    workspace(adapter, θ)
 
-Add the adapter's change to the ordered arrays in `out`. `base` supplies frozen parameters
-for adapters whose change depends on them. Both collections must match the construction shapes.
+Buffers [`add_delta!`](@ref) needs for parameters with the element type of `θ`, or `nothing`. Each concurrent task
+needs its own workspace.
+"""
+workspace(::Adapter, ::AbstractVector) = nothing
+
+"""
+    add_delta!(out, adapter, base, θ, workspace)
+
+Add the adapter's change to the ordered arrays in `out`, using the buffers from [`workspace`](@ref). `base` supplies
+frozen parameters for adapters whose change depends on them. Both collections must match the construction shapes.
 """
 function add_delta! end
 
 """
-    apply!(out, adapter, base, θ)
+    apply!(out, adapter, base, θ, workspace)
 
 Reset the selected arrays in `out` to `base`, then add the adapter's change at `θ`.
 The output arrays must not alias the frozen base arrays.
 """
-function apply!(out::AbstractVector{<:AbstractArray}, a::Adapter, base::AbstractVector{<:AbstractArray}, θ::AbstractVector)
+function apply!(out::Collection{AbstractArray}, a::Adapter, base::Collection{AbstractArray}, θ::AbstractVector, ws)
     check_inputs(a, out, base, θ)
-    for i in eachindex(base)
-        copyto!(out[i], base[i])
-    end
-    add_delta!(out, a, base, θ)
+    foreach_array((_, o, b) -> copyto!(o, b), out, base)
+    add_delta!(out, a, base, θ, ws)
     return out
 end
 
-function resolve_arrays(base::AbstractVector{<:AbstractArray})
-    isempty(base) && throw(ArgumentError("parameter selection is empty"))
-    Base.require_one_based_indexing(base)
-    for array in base
-        Base.require_one_based_indexing(array)
+"""The `dims`-shaped block of `x` starting after offset `o`, as a view."""
+param_block(x::AbstractVector, o::Integer, dims::Integer...) = reshape(view(x, (o + 1):(o + prod(dims))), dims...)
+
+"""`x` as a contiguous vector view of its column-major entries."""
+flat_view(x::AbstractArray) = reshape(view(x, ntuple(_ -> Colon(), Val(ndims(x)))...), length(x))
+
+"""Copy of `x` in an array of the same kind as `proto`."""
+array_like(proto::AbstractArray, x::AbstractArray) = copyto!(similar(proto, eltype(x), size(x)), x)
+
+"""Array of zeros with element type `T` and size `dims`, of the same kind as `proto`."""
+zeros_like(proto::AbstractArray, ::Type{T}, dims::Integer...) where {T} = fill!(similar(proto, T, dims...), zero(T))
+
+"""
+    foreach_array(f, collections...)
+
+Call `f(k, c₁[k], c₂[k], …)` for each index `k` of the equal-length `collections`. For tuples one call per element
+is generated with constant indices, so `f` is called with each element's concrete type; for other collections `f`
+is called from a loop over `k`.
+"""
+@generated function foreach_array(f::F, cs::Vararg{Tuple, N}) where {F, N}
+    calls = [:(f($k, $((:(cs[$c][$k]) for c in 1:N)...))) for k in 1:fieldcount(cs[1])]
+    return Expr(:block, calls..., :nothing)
+end
+function foreach_array(f::F, cs::Vararg{Any, N}) where {F, N}
+    for k in eachindex(first(cs))
+        f(k, map(c -> c[k], cs)...)
     end
-    return collect(eachindex(base)), map(size, base)
+    return nothing
 end
 
-function check_arrays(a::Adapter, arrays::AbstractVector{<:AbstractArray})
+"""Shapes of the parameter arrays, after checking that the selection is non-empty and one-based."""
+function array_shapes(base::Collection{AbstractArray})
+    isempty(base) && throw(ArgumentError("parameter selection is empty"))
+    Base.require_one_based_indexing(base)
+    foreach_array((_, x) -> Base.require_one_based_indexing(x), base)
+    return map(size, base)
+end
+
+"""Floating-point type of the parameter arrays, promoted across them."""
+float_type(base::Collection{AbstractArray}) = float(mapreduce(eltype, promote_type, base))
+
+"""Start offsets in `θ` of consecutive blocks with lengths `sizes`."""
+block_offsets(sizes) = accumulate(+, sizes) .- sizes
+
+function check_arrays(a::Adapter, arrays::Collection{AbstractArray})
     Base.require_one_based_indexing(arrays)
     length(arrays) == length(a.shapes) || throw(DimensionMismatch("parameter array counts differ"))
-    for (k, i) in enumerate(a.idx)
-        Base.require_one_based_indexing(arrays[i])
-        size(arrays[i]) == a.shapes[k] || throw(DimensionMismatch("parameter array $i has the wrong shape"))
+    foreach_array(arrays, a.shapes) do k, x, shape
+        Base.require_one_based_indexing(x)
+        size(x) == shape || throw(DimensionMismatch("parameter array $k has the wrong shape"))
     end
     return nothing
 end

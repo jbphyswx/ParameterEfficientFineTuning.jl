@@ -1,0 +1,7 @@
+module ParameterEfficientFineTuningStaticArraysExt
+
+using ParameterEfficientFineTuning: ParameterEfficientFineTuning, ParameterEfficientFineTuning as PEFT
+using StaticArrays: StaticArrays, StaticArrays as SA
+
+
+end # ParameterEfficientFineTuningStaticArraysExt

@@ -8,7 +8,7 @@ struct StandardScaling <: LoRAScaling end
 struct RankStabilizedScaling <: LoRAScaling end
 
 lora_scale(::StandardScaling, α::Real, r::Integer) = α / r
-lora_scale(::RankStabilizedScaling, α::Real, r::Integer) = α / sqrt(r)
+lora_scale(::RankStabilizedScaling, α::Real, r::Integer) = α / sqrt(oftype(α, r))
 
 """Distribution of a frozen or initial random factor with `fan_in` columns."""
 abstract type FactorInit end
@@ -24,17 +24,18 @@ struct KaimingUniformInit{T <: Real} <: FactorInit
     a::T
 end
 
-kaiming_bound(init::KaimingUniformInit, fan_in::Integer) = sqrt(3) * sqrt(2 / (1 + init.a^2)) / sqrt(fan_in)
+kaiming_bound(::Type{FT}, init::KaimingUniformInit, fan_in::Integer) where {FT <: AbstractFloat} =
+    sqrt(FT(3)) * sqrt(2 / (1 + FT(init.a)^2)) / sqrt(FT(fan_in))
 
 """`N(0, std²)` entries."""
 struct GaussianInit{T <: Real} <: FactorInit
     std::T
 end
 
-draw_factor(rng::Random.AbstractRNG, init::KaimingUniformInit, rows::Integer, fan_in::Integer) =
-    kaiming_bound(init, fan_in) .* (2 .* Random.rand(rng, rows, fan_in) .- 1)
-draw_factor(rng::Random.AbstractRNG, init::GaussianInit, rows::Integer, fan_in::Integer) =
-    init.std .* Random.randn(rng, rows, fan_in)
+draw_factor(rng::Random.AbstractRNG, ::Type{FT}, init::KaimingUniformInit, rows::Integer, fan_in::Integer) where {FT <: AbstractFloat} =
+    kaiming_bound(FT, init, fan_in) .* (2 .* Random.rand(rng, FT, rows, fan_in) .- 1)
+draw_factor(rng::Random.AbstractRNG, ::Type{FT}, init::GaussianInit, rows::Integer, fan_in::Integer) where {FT <: AbstractFloat} =
+    FT(init.std) .* Random.randn(rng, FT, rows, fan_in)
 
 """
     LoRA(weights; rank, alpha, scaling, init, rng)
@@ -42,10 +43,14 @@ draw_factor(rng::Random.AbstractRNG, init::GaussianInit, rows::Integer, fan_in::
 `ΔW = s·B·A` with `A ∈ R^{r×n_in}`, `B ∈ R^{n_out×r}` both trainable (Hu et al. 2021). The reference point is
 `A = A₀` drawn from `init`, `B = 0`. `θ` per matrix: `vec(A)` then `vec(B)`, column-major.
 """
-struct LoRA{FT <: AbstractFloat, M <: AbstractMatrix{FT}, VN <: AbstractVector{NTuple{2, Int}}, VI <: AbstractVector{<:Integer}, VM <: AbstractVector{M}} <: Adapter
-    idx::VI
+struct LoRA{
+    FT <: AbstractFloat,
+    VN <: Collection{NTuple{2, Int}},
+    VO <: Collection{Integer},
+    VM <: Collection{AbstractMatrix{FT}},
+} <: Adapter
     shapes::VN
-    offsets::VI
+    offsets::VO
     n::Int
     rank::Int
     scale::FT
@@ -53,7 +58,7 @@ struct LoRA{FT <: AbstractFloat, M <: AbstractMatrix{FT}, VN <: AbstractVector{N
 end
 
 function LoRA(
-    base::AbstractVector{<:AbstractMatrix};
+    base::Collection{AbstractMatrix};
     rank::Integer,
     alpha::Real,
     scaling::LoRAScaling,
@@ -61,16 +66,19 @@ function LoRA(
     rng::Random.AbstractRNG,
 )
     rank >= 1 || throw(ArgumentError("rank must be ≥ 1"))
-    idx, shapes = resolve_arrays(base)
-    sizes = [rank * (no + ni) for (no, ni) in shapes]
-    offsets = cumsum([0; sizes[1:(end - 1)]])
-    A0 = [draw_factor(rng, init, rank, ni) for (_, ni) in shapes]
-    return LoRA(idx, shapes, offsets, sum(sizes), Int(rank), float(lora_scale(scaling, alpha, rank)), A0)
+    shapes = array_shapes(base)
+    FT = float_type(base)
+    sizes = map(((no, ni),) -> rank * (no + ni), shapes)
+    A0 = map(W -> array_like(W, draw_factor(rng, FT, init, rank, size(W, 2))), base)
+    return LoRA(shapes, block_offsets(sizes), sum(sizes), Int(rank), lora_scale(scaling, FT(alpha), rank), A0)
 end
 
 nparams(a::LoRA) = a.n
-reference_point(a::LoRA) =
-    reduce(vcat, [vcat(vec(a.A0[k]), zeros(no * a.rank)) for (k, (no, _)) in enumerate(a.shapes)])
+function reference_point(a::LoRA{FT}) where {FT}
+    θ0 = zeros_like(first(a.A0), FT, a.n)
+    foreach_array((_, A0, o) -> copyto!(θ0, o + 1, A0, 1, length(A0)), a.A0, a.offsets)
+    return θ0
+end
 segments(a::LoRA) = reduce(
     vcat,
     [
@@ -79,21 +87,12 @@ segments(a::LoRA) = reduce(
     ],
 )
 
-function add_delta!(out::AbstractVector{<:AbstractMatrix}, a::LoRA, base::AbstractVector{<:AbstractMatrix}, θ::AbstractVector)
+function add_delta!(out::Collection{AbstractMatrix}, a::LoRA, base::Collection{AbstractMatrix}, θ::AbstractVector, ::Nothing)
     check_inputs(a, out, base, θ)
     r, s = a.rank, a.scale
-    @inbounds for (k, ix) in enumerate(a.idx)
-        W = out[ix]
-        no, ni = a.shapes[k]
-        oA = a.offsets[k]
-        oB = oA + r * ni
-        for j in 1:ni, i in 1:no
-            acc = zero(eltype(θ))
-            for q in 1:r
-                acc += θ[oB + i + (q - 1) * no] * θ[oA + q + (j - 1) * r]
-            end
-            W[i, j] += s * acc
-        end
+    foreach_array(out, a.offsets) do _, W, o
+        no, ni = size(W)
+        LinearAlgebra.mul!(W, param_block(θ, o + r * ni, no, r), param_block(θ, o, r, ni), s, true)
     end
     return out
 end
@@ -104,10 +103,14 @@ end
 `ΔW = s·B·A₀` with `A₀` frozen (drawn from `init`) and only `B ∈ R^{n_out×r}` trainable (LoRA-FA, Zhang et al.
 2023, arXiv:2308.03303). The reference point is `B = 0`. `θ` per matrix: `vec(B)`, column-major.
 """
-struct LoRAFA{FT <: AbstractFloat, M <: AbstractMatrix{FT}, VN <: AbstractVector{NTuple{2, Int}}, VI <: AbstractVector{<:Integer}, VM <: AbstractVector{M}} <: Adapter
-    idx::VI
+struct LoRAFA{
+    FT <: AbstractFloat,
+    VN <: Collection{NTuple{2, Int}},
+    VO <: Collection{Integer},
+    VM <: Collection{AbstractMatrix{FT}},
+} <: Adapter
     shapes::VN
-    offsets::VI
+    offsets::VO
     n::Int
     rank::Int
     scale::FT
@@ -115,7 +118,7 @@ struct LoRAFA{FT <: AbstractFloat, M <: AbstractMatrix{FT}, VN <: AbstractVector
 end
 
 function LoRAFA(
-    base::AbstractVector{<:AbstractMatrix};
+    base::Collection{AbstractMatrix};
     rank::Integer,
     alpha::Real,
     scaling::LoRAScaling,
@@ -123,32 +126,22 @@ function LoRAFA(
     rng::Random.AbstractRNG,
 )
     rank >= 1 || throw(ArgumentError("rank must be ≥ 1"))
-    idx, shapes = resolve_arrays(base)
-    sizes = [rank * no for (no, _) in shapes]
-    offsets = cumsum([0; sizes[1:(end - 1)]])
-    A0 = [draw_factor(rng, init, rank, ni) for (_, ni) in shapes]
-    return LoRAFA(idx, shapes, offsets, sum(sizes), Int(rank), float(lora_scale(scaling, alpha, rank)), A0)
+    shapes = array_shapes(base)
+    FT = float_type(base)
+    sizes = map(((no, _),) -> rank * no, shapes)
+    A0 = map(W -> array_like(W, draw_factor(rng, FT, init, rank, size(W, 2))), base)
+    return LoRAFA(shapes, block_offsets(sizes), sum(sizes), Int(rank), lora_scale(scaling, FT(alpha), rank), A0)
 end
 
 nparams(a::LoRAFA) = a.n
-reference_point(a::LoRAFA) = zeros(a.n)
+reference_point(a::LoRAFA{FT}) where {FT} = zeros_like(first(a.A0), FT, a.n)
 segments(a::LoRAFA) = [:B => (o + 1):(o + a.rank * no) for (o, (no, _)) in zip(a.offsets, a.shapes)]
 
-function add_delta!(out::AbstractVector{<:AbstractMatrix}, a::LoRAFA, base::AbstractVector{<:AbstractMatrix}, θ::AbstractVector)
+function add_delta!(out::Collection{AbstractMatrix}, a::LoRAFA, base::Collection{AbstractMatrix}, θ::AbstractVector, ::Nothing)
     check_inputs(a, out, base, θ)
     r, s = a.rank, a.scale
-    @inbounds for (k, ix) in enumerate(a.idx)
-        W = out[ix]
-        A = a.A0[k]
-        no, ni = a.shapes[k]
-        o = a.offsets[k]
-        for j in 1:ni, i in 1:no
-            acc = zero(eltype(θ))
-            for q in 1:r
-                acc += θ[o + i + (q - 1) * no] * A[q, j]
-            end
-            W[i, j] += s * acc
-        end
+    foreach_array(out, a.A0, a.offsets) do _, W, A0, o
+        LinearAlgebra.mul!(W, param_block(θ, o, size(W, 1), r), A0, s, true)
     end
     return out
 end

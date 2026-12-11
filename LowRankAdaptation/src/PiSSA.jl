@@ -9,13 +9,12 @@ column-major.
 """
 struct PiSSA{
     FT <: AbstractFloat,
-    VN <: AbstractVector{NTuple{2, Int}},
-    VI <: AbstractVector{<:Integer},
-    VM <: AbstractVector{<:AbstractMatrix{FT}},
+    VN <: Collection{NTuple{2, Int}},
+    VO <: Collection{Integer},
+    VM <: Collection{AbstractMatrix{FT}},
 } <: Adapter
-    idx::VI
     shapes::VN
-    offsets::VI
+    offsets::VO
     n::Int
     rank::Int
     scale::FT
@@ -23,19 +22,26 @@ struct PiSSA{
     B0::VM
 end
 
-function PiSSA(base::AbstractVector{<:AbstractMatrix}; rank::Integer, alpha::Real, scaling::LoRAScaling)
-    idx, shapes = resolve_arrays(base)
-    sc = float(lora_scale(scaling, alpha, rank))
-    factors = [truncated_svd(base[ix], rank) for ix in idx]
-    A0 = [sqrt.(σ ./ sc) .* permutedims(V) for (_, σ, V) in factors]
-    B0 = [U .* permutedims(sqrt.(σ ./ sc)) for (U, σ, _) in factors]
-    sizes = [rank * (no + ni) for (no, ni) in shapes]
-    offsets = cumsum([0; sizes[1:(end - 1)]])
-    return PiSSA(idx, shapes, offsets, sum(sizes), Int(rank), sc, A0, B0)
+function PiSSA(base::Collection{AbstractMatrix}; rank::Integer, alpha::Real, scaling::LoRAScaling)
+    shapes = array_shapes(base)
+    FT = float_type(base)
+    sc = lora_scale(scaling, FT(alpha), rank)
+    factors = map(W -> truncated_svd(FT, W, rank), base)
+    A0 = map(((_, σ, V),) -> sqrt.(σ ./ sc) .* permutedims(V), factors)
+    B0 = map(((U, σ, _),) -> U .* permutedims(sqrt.(σ ./ sc)), factors)
+    sizes = map(((no, ni),) -> rank * (no + ni), shapes)
+    return PiSSA(shapes, block_offsets(sizes), sum(sizes), Int(rank), sc, A0, B0)
 end
 
 nparams(a::PiSSA) = a.n
-reference_point(a::PiSSA) = reduce(vcat, [vcat(vec(a.A0[k]), vec(a.B0[k])) for k in eachindex(a.A0)])
+function reference_point(a::PiSSA{FT}) where {FT}
+    θ0 = similar(first(a.A0), FT, a.n)
+    foreach_array(a.A0, a.B0, a.offsets) do _, A0, B0, o
+        copyto!(θ0, o + 1, A0, 1, length(A0))
+        copyto!(θ0, o + length(A0) + 1, B0, 1, length(B0))
+    end
+    return θ0
+end
 segments(a::PiSSA) = reduce(
     vcat,
     [
@@ -44,22 +50,13 @@ segments(a::PiSSA) = reduce(
     ],
 )
 
-function add_delta!(out::AbstractVector{<:AbstractMatrix}, a::PiSSA, base::AbstractVector{<:AbstractMatrix}, θ::AbstractVector)
+function add_delta!(out::Collection{AbstractMatrix}, a::PiSSA, base::Collection{AbstractMatrix}, θ::AbstractVector, ::Nothing)
     check_inputs(a, out, base, θ)
     r, s = a.rank, a.scale
-    @inbounds for (k, ix) in enumerate(a.idx)
-        W = out[ix]
-        A0, B0 = a.A0[k], a.B0[k]
-        no, ni = a.shapes[k]
-        oA = a.offsets[k]
-        oB = oA + r * ni
-        for j in 1:ni, i in 1:no
-            acc = zero(eltype(θ))
-            for q in 1:r
-                acc += θ[oB + i + (q - 1) * no] * θ[oA + q + (j - 1) * r] - B0[i, q] * A0[q, j]
-            end
-            W[i, j] += s * acc
-        end
+    foreach_array(out, a.A0, a.B0, a.offsets) do _, W, A0, B0, o
+        no, ni = size(W)
+        LinearAlgebra.mul!(W, param_block(θ, o + r * ni, no, r), param_block(θ, o, r, ni), s, true)
+        LinearAlgebra.mul!(W, B0, A0, -s, true)
     end
     return out
 end

@@ -8,13 +8,12 @@ point is `b = 0`, `d = d_init`, so `∂ΔW/∂b ≠ 0` there. `θ` per matrix: `
 """
 struct VeRA{
     FT <: AbstractFloat,
-    VN <: AbstractVector{NTuple{2, Int}},
-    VI <: AbstractVector{<:Integer},
+    VN <: Collection{NTuple{2, Int}},
+    VO <: Collection{Integer},
     M <: AbstractMatrix{FT},
 } <: Adapter
-    idx::VI
     shapes::VN
-    offsets::VI
+    offsets::VO
     n::Int
     rank::Int
     d_init::FT
@@ -23,42 +22,46 @@ struct VeRA{
 end
 
 function VeRA(
-    base::AbstractVector{<:AbstractMatrix};
+    base::Collection{AbstractMatrix};
     rank::Integer,
     d_init::Real,
     init::FactorInit,
     rng::Random.AbstractRNG,
 )
     rank >= 1 || throw(ArgumentError("rank must be ≥ 1"))
-    idx, shapes = resolve_arrays(base)
+    shapes = array_shapes(base)
+    FT = float_type(base)
     no_max, ni_max = maximum(first, shapes), maximum(last, shapes)
-    A = draw_factor(rng, init, rank, ni_max)
-    B = draw_factor(rng, init, no_max, rank)
-    sizes = [no + rank for (no, _) in shapes]
-    offsets = cumsum([0; sizes[1:(end - 1)]])
-    return VeRA(idx, shapes, offsets, sum(sizes), Int(rank), float(d_init), A, B)
+    A = array_like(first(base), draw_factor(rng, FT, init, rank, ni_max))
+    B = array_like(first(base), draw_factor(rng, FT, init, no_max, rank))
+    sizes = map(((no, _),) -> no + rank, shapes)
+    return VeRA(shapes, block_offsets(sizes), sum(sizes), Int(rank), FT(d_init), A, B)
 end
 
 nparams(a::VeRA) = a.n
-reference_point(a::VeRA) = reduce(vcat, [vcat(zeros(no), fill(a.d_init, a.rank)) for (no, _) in a.shapes])
+function reference_point(a::VeRA{FT}) where {FT}
+    θ0 = zeros_like(a.A, FT, a.n)
+    foreach_array((_, (no, _), o) -> fill!(view(θ0, (o + no + 1):(o + no + a.rank)), a.d_init), a.shapes, a.offsets)
+    return θ0
+end
 segments(a::VeRA) =
     reduce(vcat, [[:b => (o + 1):(o + no), :d => (o + no + 1):(o + no + a.rank)] for (o, (no, _)) in zip(a.offsets, a.shapes)])
 
-function add_delta!(out::AbstractVector{<:AbstractMatrix}, a::VeRA, base::AbstractVector{<:AbstractMatrix}, θ::AbstractVector)
+function workspace(a::VeRA{FT}, θ::AbstractVector) where {FT}
+    T = promote_type(FT, eltype(θ))
+    return (; Bb = similar(a.B, T, size(a.B)), Ad = similar(a.A, T, size(a.A)))
+end
+
+function add_delta!(out::Collection{AbstractMatrix}, a::VeRA, base::Collection{AbstractMatrix}, θ::AbstractVector, ws)
     check_inputs(a, out, base, θ)
     r, A, B = a.rank, a.A, a.B
-    @inbounds for (k, ix) in enumerate(a.idx)
-        W = out[ix]
-        no, ni = a.shapes[k]
-        ob = a.offsets[k]
-        od = ob + no
-        for j in 1:ni, i in 1:no
-            acc = zero(eltype(θ))
-            for q in 1:r
-                acc += B[i, q] * θ[od + q] * A[q, j]
-            end
-            W[i, j] += θ[ob + i] * acc
-        end
+    foreach_array(out, a.offsets) do _, W, o
+        no, ni = size(W)
+        Bb = view(ws.Bb, 1:no, :)
+        Ad = view(ws.Ad, :, 1:ni)
+        Bb .= view(θ, (o + 1):(o + no)) .* view(B, 1:no, :)
+        Ad .= view(θ, (o + no + 1):(o + no + r)) .* view(A, :, 1:ni)
+        LinearAlgebra.mul!(W, Bb, Ad, true, true)
     end
     return out
 end

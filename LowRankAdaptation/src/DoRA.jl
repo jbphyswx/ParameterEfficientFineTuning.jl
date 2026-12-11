@@ -9,14 +9,13 @@ output row of the `(n_out, n_in)` weight as in PEFT (`linalg.norm(weight, dim=1)
 """
 struct DoRA{
     FT <: AbstractFloat,
-    VN <: AbstractVector{NTuple{2, Int}},
-    VI <: AbstractVector{<:Integer},
-    VM <: AbstractVector{<:AbstractMatrix{FT}},
-    VV <: AbstractVector{<:AbstractVector{FT}},
+    VN <: Collection{NTuple{2, Int}},
+    VO <: Collection{Integer},
+    VM <: Collection{AbstractMatrix{FT}},
+    VV <: Collection{AbstractVector{FT}},
 } <: Adapter
-    idx::VI
     shapes::VN
-    offsets::VI
+    offsets::VO
     n::Int
     rank::Int
     scale::FT
@@ -24,17 +23,15 @@ struct DoRA{
     m0::VV
 end
 
-function _row_norm(W0::AbstractMatrix, i::Integer)
-    acc = 0.0
-    @inbounds for j in axes(W0, 2)
-        v = W0[i, j]
-        acc += v * v
-    end
-    return sqrt(acc)
+"""Euclidean norms of the rows of `W0` in `FT`, in an array like `W0`."""
+function row_norms(::Type{FT}, W0::AbstractMatrix) where {FT <: AbstractFloat}
+    m = similar(W0, FT, size(W0, 1), 1)
+    sum!(x -> abs2(FT(x)), m, W0)
+    return vec(m .= sqrt.(m))
 end
 
 function DoRA(
-    base::AbstractVector{<:AbstractMatrix};
+    base::Collection{AbstractMatrix};
     rank::Integer,
     alpha::Real,
     scaling::LoRAScaling,
@@ -42,18 +39,24 @@ function DoRA(
     rng::Random.AbstractRNG,
 )
     rank >= 1 || throw(ArgumentError("rank must be ≥ 1"))
-    idx, shapes = resolve_arrays(base)
-    A0 = [draw_factor(rng, init, rank, ni) for (_, ni) in shapes]
-    m0 = [[_row_norm(base[ix], i) for i in 1:shapes[k][1]] for (k, ix) in enumerate(idx)]
+    shapes = array_shapes(base)
+    FT = float_type(base)
+    A0 = map(W -> array_like(W, draw_factor(rng, FT, init, rank, size(W, 2))), base)
+    m0 = map(W0 -> row_norms(FT, W0), base)
     any(any(iszero, m) for m in m0) && throw(ArgumentError("DoRA needs every base row to have nonzero norm"))
-    sizes = [no + rank * (no + ni) for (no, ni) in shapes]
-    offsets = cumsum([0; sizes[1:(end - 1)]])
-    return DoRA(idx, shapes, offsets, sum(sizes), Int(rank), float(lora_scale(scaling, alpha, rank)), A0, m0)
+    sizes = map(((no, ni),) -> no + rank * (no + ni), shapes)
+    return DoRA(shapes, block_offsets(sizes), sum(sizes), Int(rank), lora_scale(scaling, FT(alpha), rank), A0, m0)
 end
 
 nparams(a::DoRA) = a.n
-reference_point(a::DoRA) =
-    reduce(vcat, [vcat(a.m0[k], vec(a.A0[k]), zeros(no * a.rank)) for (k, (no, _)) in enumerate(a.shapes)])
+function reference_point(a::DoRA{FT}) where {FT}
+    θ0 = zeros_like(first(a.A0), FT, a.n)
+    foreach_array(a.m0, a.A0, a.offsets) do _, m0, A0, o
+        copyto!(θ0, o + 1, m0, 1, length(m0))
+        copyto!(θ0, o + length(m0) + 1, A0, 1, length(A0))
+    end
+    return θ0
+end
 segments(a::DoRA) = reduce(
     vcat,
     [
@@ -65,35 +68,23 @@ segments(a::DoRA) = reduce(
     ],
 )
 
-@inline function _dora_entry(W0, θ, i, j, oA, oB, no, r, s)
-    acc = zero(eltype(θ))
-    @inbounds for q in 1:r
-        acc += θ[oB + i + (q - 1) * no] * θ[oA + q + (j - 1) * r]
-    end
-    return @inbounds W0[i, j] + s * acc
+function workspace(a::DoRA{FT}, θ::AbstractVector) where {FT}
+    T = promote_type(FT, eltype(θ))
+    no_max, ni_max = maximum(first, a.shapes), maximum(last, a.shapes)
+    return (; V = similar(first(a.A0), T, no_max, ni_max), nrm = similar(first(a.A0), T, no_max, 1))
 end
 
-function add_delta!(out::AbstractVector{<:AbstractMatrix}, a::DoRA, base::AbstractVector{<:AbstractMatrix}, θ::AbstractVector)
+function add_delta!(out::Collection{AbstractMatrix}, a::DoRA, base::Collection{AbstractMatrix}, θ::AbstractVector, ws)
     check_inputs(a, out, base, θ)
     r, s = a.rank, a.scale
-    @inbounds for (k, ix) in enumerate(a.idx)
-        W = out[ix]
-        W0 = base[ix]
-        no, ni = a.shapes[k]
-        om = a.offsets[k]
-        oA = om + no
-        oB = oA + r * ni
-        for i in 1:no
-            nrm2 = 0.0
-            for j in 1:ni
-                v = _dora_entry(W0, θ, i, j, oA, oB, no, r, s)
-                nrm2 += v * v
-            end
-            c = θ[om + i] / sqrt(nrm2)
-            for j in 1:ni
-                W[i, j] += c * _dora_entry(W0, θ, i, j, oA, oB, no, r, s) - W0[i, j]
-            end
-        end
+    foreach_array(out, base, a.offsets) do _, W, W0, o
+        no, ni = size(W)
+        V = view(ws.V, 1:no, 1:ni)
+        nrm = view(ws.nrm, 1:no, :)
+        V .= W0
+        LinearAlgebra.mul!(V, param_block(θ, o + no + r * ni, no, r), param_block(θ, o + no, r, ni), s, true)
+        sum!(abs2, nrm, V)
+        W .+= (view(θ, (o + 1):(o + no)) ./ sqrt.(nrm)) .* V .- W0
     end
     return out
 end

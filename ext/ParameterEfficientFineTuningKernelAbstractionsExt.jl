@@ -1,0 +1,7 @@
+module ParameterEfficientFineTuningKernelAbstractionsExt
+
+using ParameterEfficientFineTuning: ParameterEfficientFineTuning, ParameterEfficientFineTuning as PEFT
+using KernelAbstractions: KernelAbstractions, KernelAbstractions as KA
+
+
+end # ParameterEfficientFineTuningKernelAbstractionsExt

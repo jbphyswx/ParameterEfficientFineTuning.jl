@@ -8,13 +8,12 @@ column-major.
 """
 struct LoRAXS{
     FT <: AbstractFloat,
-    VN <: AbstractVector{NTuple{2, Int}},
-    VI <: AbstractVector{<:Integer},
-    VM <: AbstractVector{<:AbstractMatrix{FT}},
+    VN <: Collection{NTuple{2, Int}},
+    VO <: Collection{Integer},
+    VM <: Collection{AbstractMatrix{FT}},
 } <: Adapter
-    idx::VI
     shapes::VN
-    offsets::VI
+    offsets::VO
     n::Int
     rank::Int
     scale::FT
@@ -22,38 +21,30 @@ struct LoRAXS{
     Q::VM
 end
 
-function LoRAXS(base::AbstractVector{<:AbstractMatrix}; rank::Integer, alpha::Real, scaling::LoRAScaling)
-    idx, shapes = resolve_arrays(base)
-    factors = [truncated_svd(base[ix], rank) for ix in idx]
-    U = [f[1] for f in factors]
-    Q = [f[2] .* permutedims(f[3]) for f in factors]
-    sizes = fill(rank^2, length(idx))
-    offsets = cumsum([0; sizes[1:(end - 1)]])
-    return LoRAXS(idx, shapes, offsets, sum(sizes), Int(rank), float(lora_scale(scaling, alpha, rank)), U, Q)
+function LoRAXS(base::Collection{AbstractMatrix}; rank::Integer, alpha::Real, scaling::LoRAScaling)
+    shapes = array_shapes(base)
+    FT = float_type(base)
+    factors = map(W -> truncated_svd(FT, W, rank), base)
+    U = map(f -> f[1], factors)
+    Q = map(f -> f[2] .* permutedims(f[3]), factors)
+    sizes = map(_ -> rank^2, shapes)
+    return LoRAXS(shapes, block_offsets(sizes), sum(sizes), Int(rank), lora_scale(scaling, FT(alpha), rank), U, Q)
 end
 
 nparams(a::LoRAXS) = a.n
-reference_point(a::LoRAXS) = zeros(a.n)
+reference_point(a::LoRAXS{FT}) where {FT} = zeros_like(first(a.U), FT, a.n)
 segments(a::LoRAXS) = [:R => (o + 1):(o + a.rank^2) for o in a.offsets]
 
-function add_delta!(out::AbstractVector{<:AbstractMatrix}, a::LoRAXS, base::AbstractVector{<:AbstractMatrix}, θ::AbstractVector)
+workspace(a::LoRAXS{FT}, θ::AbstractVector) where {FT} =
+    (; M = similar(first(a.Q), promote_type(FT, eltype(θ)), a.rank, maximum(last, a.shapes)))
+
+function add_delta!(out::Collection{AbstractMatrix}, a::LoRAXS, base::Collection{AbstractMatrix}, θ::AbstractVector, ws)
     check_inputs(a, out, base, θ)
     r, s = a.rank, a.scale
-    @inbounds for (k, ix) in enumerate(a.idx)
-        W = out[ix]
-        U, Q = a.U[k], a.Q[k]
-        no, ni = a.shapes[k]
-        o = a.offsets[k]
-        for j in 1:ni, p in 1:r
-            t = zero(eltype(θ))
-            for q in 1:r
-                t += θ[o + p + (q - 1) * r] * Q[q, j]
-            end
-            t *= s
-            for i in 1:no
-                W[i, j] += U[i, p] * t
-            end
-        end
+    foreach_array(out, a.U, a.Q, a.offsets) do _, W, U, Q, o
+        M = view(ws.M, :, 1:size(W, 2))
+        LinearAlgebra.mul!(M, param_block(θ, o, r, r), Q)
+        LinearAlgebra.mul!(W, U, M, s, true)
     end
     return out
 end
